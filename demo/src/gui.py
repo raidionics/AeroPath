@@ -1,14 +1,12 @@
 import os
+from zipfile import ZipFile
 
 import gradio as gr
-from zipfile import ZipFile
 from PIL import Image
 
 from .convert import nifti_to_obj
 from .css_style import css
 from .inference import run_model
-from .logger import flush_logs
-from .logger import read_logs
 from .logger import setup_logger
 from .utils import load_ct_to_numpy
 from .utils import load_pred_volume_to_numpy
@@ -66,37 +64,49 @@ class WebUI:
         return (img, [(pred, self.class_name)])
 
     def upload_file(self, file):
-        out = file.name
-        LOGGER.info(f"File uploaded: {out}")
-        return out
+        return file.name
 
     def process(self, mesh_file_name):
-        path = mesh_file_name.name
-        run_model(
-            path,
-            model_path=os.path.join(self.cwd, "resources/models/"),
-            task=self.class_names[self.class_name],
-            name=self.result_names[self.class_name],
-        )
-        LOGGER.info("Converting prediction NIfTI to OBJ...")
-        nifti_to_obj("prediction.nii.gz")
+        # Send only this request's progress to the UI, never server log output.
+        messages = []
 
-        LOGGER.info("Loading CT to numpy...")
-        self.images = load_ct_to_numpy(path)
+        def progress(message):
+            messages.append(message)
+            return gr.skip(), gr.skip(), "\n".join(messages)
 
-        LOGGER.info("Loading prediction volume to numpy..")
-        self.pred_images = load_pred_volume_to_numpy("./prediction.nii.gz")
+        try:
+            path = mesh_file_name.name
+            yield progress("Running segmentation...")
+            run_model(
+                path,
+                model_path=os.path.join(self.cwd, "resources/models/"),
+                task=self.class_names[self.class_name],
+                name=self.result_names[self.class_name],
+            )
+            yield progress("Converting prediction NIfTI to OBJ...")
+            nifti_to_obj("prediction.nii.gz")
 
-        slider = gr.Slider(
-            minimum=0,
-            maximum=len(self.images) - 1,
-            value=int(len(self.images) / 2),
-            step=1,
-            label="Which 2D slice to show",
-            interactive=True,
-        )
+            yield progress("Loading CT...")
+            self.images = load_ct_to_numpy(path)
 
-        return "./prediction.obj", slider
+            yield progress("Loading prediction volume...")
+            self.pred_images = load_pred_volume_to_numpy("./prediction.nii.gz")
+
+            slider = gr.Slider(
+                minimum=0,
+                maximum=len(self.images) - 1,
+                value=int(len(self.images) / 2),
+                step=1,
+                label="Which 2D slice to show",
+                interactive=True,
+            )
+        except Exception:
+            LOGGER.exception("Segmentation failed")
+            yield progress("Segmentation failed.")
+            raise gr.Error("Segmentation failed.") from None
+
+        messages.append("Segmentation complete.")
+        yield "./prediction.obj", slider, "\n".join(messages)
 
     def get_img_pred_pair(self, k):
         img = self.images[k]
@@ -115,7 +125,7 @@ class WebUI:
         os.makedirs(output_dir, exist_ok=True)
 
         zip_filename = os.path.join(output_dir, "generated_files.zip")
-        with ZipFile(zip_filename, 'w') as zf:
+        with ZipFile(zip_filename, "w") as zf:
             zf.write("./prediction.nii.gz")
 
         return zip_filename
@@ -141,13 +151,18 @@ class WebUI:
                         interactive=True,
                     )
 
-                    self.slider.change(fn=self.get_img_pred_pair, inputs=self.slider, outputs=t)
+                    self.slider.change(
+                        fn=self.get_img_pred_pair, inputs=self.slider, outputs=t
+                    )
 
             with gr.Group():
                 self.volume_renderer.render()
-                self.download_btn = gr.DownloadButton(label="Download results", visible=False)
-                self.download_file = gr.File(label="Download Zip", interactive=True, visible=False)
-
+                self.download_btn = gr.DownloadButton(
+                    label="Download results", visible=False
+                )
+                self.download_file = gr.File(
+                    label="Download Zip", interactive=True, visible=False
+                )
 
     def run(self):
         with gr.Blocks(css=css) as demo:
@@ -156,7 +171,9 @@ class WebUI:
                     logs = gr.Textbox(
                         placeholder="\n" * 16,
                         label="Logs",
-                        info="Verbose from inference will be displayed below.",
+                        info="Progress for the current run.",
+                        value="",
+                        interactive=False,
                         lines=38,
                         max_lines=38,
                         autoscroll=True,
@@ -166,9 +183,6 @@ class WebUI:
                         container=True,
                         # line_breaks=True,
                     )
-                    timer = gr.Timer(value=1, active=True)
-                    timer.tick(fn=read_logs, inputs=None, outputs=logs)
-                    # demo.load(read_logs, None, logs, every=0.5)
 
                 with gr.Column(scale=2):
                     with gr.Row():
@@ -185,10 +199,19 @@ class WebUI:
                                 [sidebar_left, sidebar_state],
                             )
 
-                            btn_clear_logs = gr.Button("Clear logs", elem_id="logs-button")
-                            btn_clear_logs.click(flush_logs, [], [])
+                            btn_clear_logs = gr.Button(
+                                "Clear logs", elem_id="logs-button"
+                            )
+                            btn_clear_logs.click(
+                                lambda: "",
+                                inputs=None,
+                                outputs=logs,
+                                queue=False,
+                            )
 
-                        self.file_output = gr.File(file_count="single", elem_id="upload")
+                        self.file_output = gr.File(
+                            file_count="single", elem_id="upload"
+                        )
 
                         self.model_selector = gr.Dropdown(
                             list(self.class_names.keys()),
@@ -198,7 +221,11 @@ class WebUI:
                         )
 
                         with gr.Column(min_width=150):
-                            self.run_btn = gr.Button("Run segmentation", variant="primary", elem_id="run-button")
+                            self.run_btn = gr.Button(
+                                "Run segmentation",
+                                variant="primary",
+                                elem_id="run-button",
+                            )
 
                     with gr.Row():
                         gr.Examples(
@@ -221,16 +248,36 @@ class WebUI:
                     self.setup_interface_outputs()
 
             # Define the signals/slots
-            self.file_output.upload(self.upload_file, self.file_output, self.file_output)
-            self.model_selector.input(fn=lambda x: self.set_class_name(x), inputs=self.model_selector, outputs=None)
-            self.run_btn.click(fn=self.process, inputs=[self.file_output],
-                               outputs=[self.volume_renderer, self.slider]).then(fn=lambda:
-            gr.DownloadButton(visible=True), inputs=None, outputs=self.download_btn)
-            self.download_btn.click(fn=self.package_results, inputs=[], outputs=self.download_file).then(fn=lambda
-                file_path: gr.File(label="Download Zip", visible=True, value=file_path), inputs=self.download_file,
-                                    outputs=self.download_file)
+            self.file_output.upload(
+                self.upload_file, self.file_output, self.file_output
+            )
+            self.model_selector.input(
+                fn=lambda x: self.set_class_name(x),
+                inputs=self.model_selector,
+                outputs=None,
+            )
+            self.run_btn.click(
+                fn=self.process,
+                inputs=[self.file_output],
+                outputs=[self.volume_renderer, self.slider, logs],
+            ).success(
+                fn=lambda: gr.DownloadButton(visible=True),
+                inputs=None,
+                outputs=self.download_btn,
+            )
+            self.download_btn.click(
+                fn=self.package_results, inputs=[], outputs=self.download_file
+            ).then(
+                fn=lambda file_path: gr.File(
+                    label="Download Zip", visible=True, value=file_path
+                ),
+                inputs=self.download_file,
+                outputs=self.download_file,
+            )
         # sharing app publicly -> share=True:
         # https://gradio.app/sharing-your-app/
         # inference times > 60 seconds -> need queue():
         # https://github.com/tloen/alpaca-lora/issues/60#issuecomment-1510006062
-        demo.queue().launch(server_name="0.0.0.0", server_port=7860, share=self.share)
+        demo.queue().launch(
+            server_name="0.0.0.0", server_port=7860, share=self.share
+        )
